@@ -1,0 +1,11 @@
+# Ignora tudo e libera só os arquivos do projeto, para que nenhum PDF
+# (nem o resultado de uma conversão) seja publicado por engano.
+*
+!.gitignore
+!README.md
+!requirements.txt
+!pdf2md.py
+!converter.py
+!converter.bat
+!.gitattributes
+!LICENSE
