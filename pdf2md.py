@@ -10,6 +10,7 @@ import re
 import shutil
 import sys
 import tempfile
+import warnings
 from pathlib import Path
 from urllib.parse import quote
 
@@ -117,6 +118,32 @@ def criar_analisador() -> Analisador:
 
 
 # --------------------------------------------------------------------------
+# Progresso
+# --------------------------------------------------------------------------
+_largura_progresso = 0
+
+
+def mostrar_progresso(texto: str = "") -> None:
+    """Reescreve a linha de progresso (vazio apaga). Só aparece em janela de terminal."""
+    global _largura_progresso
+    if not sys.stderr.isatty() or not (texto or _largura_progresso):
+        return
+    sys.stderr.write("\r" + texto.ljust(_largura_progresso) + ("" if texto else "\r"))
+    sys.stderr.flush()
+    _largura_progresso = len(texto)
+
+
+class SaidaBiblioteca(io.StringIO):
+    """Descarta o que a biblioteca imprime, aproveitando só o contador "(12/823)"."""
+
+    def write(self, texto: str) -> int:
+        m = re.search(r"\(\s*(\d+)/(\d+)\)", texto)
+        if m and m[1] != "0":
+            mostrar_progresso(f"Analisando: página {m[1]} de {m[2]}")
+        return len(texto)
+
+
+# --------------------------------------------------------------------------
 # Tesseract
 # --------------------------------------------------------------------------
 def localizar_tesseract() -> str | None:
@@ -154,6 +181,51 @@ def localizar_tesseract() -> str | None:
 # --------------------------------------------------------------------------
 # OCR
 # --------------------------------------------------------------------------
+def tolerar_imagens_ilegiveis() -> None:
+    """Impede que uma imagem fora do padrão derrube a análise de OCR da biblioteca.
+
+    A análise decodifica os bytes crus da maior imagem da página. Se eles não forem
+    reconhecidos (um JPEG com bytes sobrando no início, por exemplo), a análise é
+    refeita com a imagem como ela aparece na página. Também oculta os avisos de
+    divisão por zero que imagens de cor lisa provocam no cálculo.
+    """
+    import importlib
+
+    import pymupdf
+
+    modulo = importlib.import_module("pymupdf4llm.ocr.analyze_page")
+    calcular = modulo.compute_features
+
+    def legivel(dados) -> bool:
+        try:
+            pymupdf.Pixmap(dados)
+            return True
+        except Exception:
+            return False
+
+    def calcular_sem_avisos(blocks, page_rect, page):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            return calcular(blocks, page_rect, page)
+
+    def calcular_tolerante(blocks, page_rect, page):
+        try:
+            return calcular_sem_avisos(blocks, page_rect, page)
+        except pymupdf.mupdf.FzErrorBase:
+            trocados = []
+            for b in blocks:
+                if b["type"] == 1 and not legivel(b["image"]):
+                    area = pymupdf.Rect(b["bbox"]) & page_rect
+                    if area.is_empty:
+                        continue
+                    pix = page.get_pixmap(clip=area, dpi=150, alpha=False)
+                    b = {**b, "image": pix.tobytes("png"), "mask": None}
+                trocados.append(b)
+            return calcular_sem_avisos(trocados, page_rect, page)
+
+    modulo.compute_features = calcular_tolerante
+
+
 def refazer_ocr(page) -> None:
     """Troca todo o texto da página (só em memória) pelo resultado do OCR."""
     import pymupdf
@@ -280,7 +352,8 @@ def salvar_figuras(parsed, original, pasta: Path, prefixo_link: str, dpi: int) -
     import pymupdf
 
     total = 0
-    for pagina in parsed.pages:
+    for i, pagina in enumerate(parsed.pages, 1):
+        mostrar_progresso(f"Salvando figuras: página {i} de {len(parsed.pages)}")
         page = original[pagina.page_number - 1]
         page.remove_rotation()
         pagina.boxes = ajustar_figuras(pagina.boxes, page)
@@ -414,7 +487,8 @@ def converter(pdf: Path, args, falta_ocr: str | None) -> str:
     if args.forcar_ocr:
         if falta_ocr:
             raise ErroConversao(f"--forcar-ocr não é possível: {falta_ocr}")
-        for n in paginas:
+        for i, n in enumerate(paginas, 1):
+            mostrar_progresso(f"Executando OCR: página {i} de {len(paginas)}")
             refazer_ocr(doc[n])
     elif not args.sem_ocr:
         if falta_ocr:
@@ -439,9 +513,9 @@ def converter(pdf: Path, args, falta_ocr: str | None) -> str:
     with tempfile.TemporaryDirectory(prefix=".pdf2md-", dir=saida,
                                      ignore_cleanup_errors=True) as t:
         temp = Path(t)
-        with contextlib.redirect_stdout(io.StringIO()):  # a biblioteca usa print()
+        with contextlib.redirect_stdout(SaidaBiblioteca()):  # a biblioteca usa print()
             parsed = parse_document(doc, filename=pdf.name, pages=paginas,
-                                    force_text=True, **opcoes_ocr)
+                                    force_text=True, show_progress=True, **opcoes_ocr)
         figuras = salvar_figuras(parsed, original, temp / "imagens",
                                  quote(imagens.name), args.dpi)
         resumo = f"{len(paginas)} página(s), {figuras} figura(s)"
@@ -452,6 +526,7 @@ def converter(pdf: Path, args, falta_ocr: str | None) -> str:
         (temp / "saida.md").write_text(texto, encoding="utf-8", errors="replace")
         publicar(temp, md, imagens, args.sobrescrever)
 
+    mostrar_progresso()
     for aviso in avisos:
         print(f"AVISO: {pdf.name}: {aviso}", file=sys.stderr)
     return f"{md} ({resumo})"
@@ -489,6 +564,7 @@ def main(argv=None) -> int:
     pymupdf.set_messages(stream=io.StringIO())
     pymupdf.TOOLS.mupdf_display_errors(False)
     pymupdf.TOOLS.mupdf_display_warnings(False)
+    tolerar_imagens_ilegiveis()
 
     falta_ocr = None
     if not args.sem_ocr:
@@ -500,7 +576,11 @@ def main(argv=None) -> int:
     falhas = 0
     for pdf in pdfs:
         try:
-            print(f"OK: {converter(pdf, args, falta_ocr)}", flush=True)
+            try:
+                resultado = converter(pdf, args, falta_ocr)
+            finally:
+                mostrar_progresso()
+            print(f"OK: {resultado}", flush=True)
         except ErroConversao as e:
             falhas += 1
             print(f"ERRO: {pdf.name}: {e}", file=sys.stderr, flush=True)
